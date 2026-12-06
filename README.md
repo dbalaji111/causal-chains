@@ -41,3 +41,33 @@ The display that this code produces is shown at the top of this page.
 ## Colab Demo
 
 [Google Colab Demo](https://colab.research.google.com/drive/15jePDNKEf_5EXbwyAF8v3eGIMozG4hBF?usp=sharing)
+
+
+## Predicting next outcomes with a reasoning model
+
+`OutcomeChain` works the other way round from `CausalChain`. Instead of extracting causes and effects that are already in a text, it starts from a single event and asks a reasoning model (Claude, with adaptive thinking) which outcomes are most likely to follow. Each predicted outcome is expanded in turn, which builds a tree of possible futures with a probability on every edge.
+
+Set up credentials first: run `ant auth login` or set `ANTHROPIC_API_KEY`.
+
+```python
+from causal_chains.OutcomeChain import OutcomeChain
+
+oc = OutcomeChain(
+    "The central bank raises interest rates by 1%",
+    context="Inflation is at 6% and unemployment is low.",  # optional background
+)
+oc.predict(depth=3, breadth=3, min_probability=0.2)
+
+for chain, p in oc.ranked_chains()[:5]:
+    print(round(p, 3), " -> ".join(chain))
+
+oc.visualize(oc.most_probable_chain())  # whole tree, most probable chain in red
+```
+
+- `next_outcomes(event, history, breadth)` makes one model call and returns the `breadth` most probable outcomes of `event`, each with a `probability` and one sentence of `reasoning`.
+- `predict(depth, breadth, min_probability)` expands the tree `depth` levels deep. Outcomes below `min_probability` stay as leaves and aren't expanded, which limits the number of model calls (at most `1 + breadth + breadth^2 + ...`).
+- `connections` has the same shape as in `CausalChain`: `{event: [(next_event, probability), ...]}`. `reasoning[(event, next_event)]` holds the model's explanation for each edge.
+- `ranked_chains()` lists every chain by joint probability (the product of its edge probabilities). `most_probable_chain()` returns the longest chain with the highest joint probability.
+- `visualize()` needs Graphviz installed (for example, `apt-get install graphviz`).
+
+The probabilities are the model's own estimates, not calibrated frequencies. Use them to rank the outcomes, not as exact odds.
