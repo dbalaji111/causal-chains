@@ -14,7 +14,7 @@ setuptools.setup(
     url="https://github.com/helliun/causal-chains",
     packages=["causal_chains"],#setuptools.find_packages(),
     #py_modules = ["src/causal_chains"],
-    install_requires = ["hatchling","transformers","sentence-transformers","pydot","tqdm","anthropic","pydantic"]
+    install_requires = ["hatchling","transformers","sentence-transformers","pydot","tqdm","anthropic","pydantic","requests"]
 ,
     classifiers=(
         "Programming Language :: Python :: 3",

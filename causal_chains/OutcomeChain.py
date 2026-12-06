@@ -1,16 +1,18 @@
 """Predict the probable next outcomes of an event with a reasoning model.
 
 Where ``CausalChain`` extracts cause -> effect pairs that are already written in
-a text, ``OutcomeChain`` starts from one event and asks Claude (with adaptive
-thinking) what is likely to happen next. Each predicted outcome is expanded in
+a text, ``OutcomeChain`` starts from one event and asks a reasoning model what
+is likely to happen next: Claude by default, or your own fine-tuned model served
+behind a chat-completions API (``ServerBackend``). Each predicted outcome is expanded in
 turn, which builds a tree of possible futures with a probability on every edge.
 """
 
+import json
+import re
 from typing import Dict, List, Optional, Tuple
 
-import anthropic
 import pydot
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 try:
     from IPython.display import Image, display
@@ -42,8 +44,137 @@ class OutcomePrediction(BaseModel):
     outcomes: List[Outcome]
 
 
+JSON_INSTRUCTIONS = """
+
+Reply with only a JSON object, no other text, in exactly this form:
+{"outcomes": [{"event": "...", "probability": 0.0, "reasoning": "..."}]}"""
+
+
+class ClaudeBackend:
+    """Predicts outcomes with Claude (adaptive thinking + structured output)."""
+
+    def __init__(self, model: str = "claude-opus-5-5", effort: str = "high", client=None):
+        import anthropic  # only needed when this backend is used
+
+        # Credentials come from ANTHROPIC_API_KEY or an `ant auth login` profile.
+        self.client = client or anthropic.Anthropic()
+        self.model = model
+        self.effort = effort
+
+    def predict(self, system: str, prompt: str) -> List[Outcome]:
+        response = self.client.beta.messages.parse(
+            model=self.model,
+            max_tokens=16000,
+            system=system,
+            thinking={"type": "adaptive"},
+            output_config={"effort": self.effort},
+            # If the model declines for policy reasons, retry on the default fallback model.
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+            messages=[{"role": "user", "content": prompt}],
+            output_format=OutcomePrediction,
+        )
+        if response.stop_reason == "refusal" or response.parsed_output is None:
+            return []
+        return response.parsed_output.outcomes
+
+
+class ServerBackend:
+    """Predicts outcomes with your own model behind a chat-completions server.
+
+    Works with servers that expose ``POST {base_url}/chat/completions``:
+    vLLM (``vllm serve``), Hugging Face TGI, Ollama, llama.cpp server, SGLang.
+
+    Example, with the model served on a cluster and an SSH tunnel to it::
+
+        backend = ServerBackend("http://localhost:8000/v1", model="/path/to/my-model")
+        oc = OutcomeChain("Event...", backend=backend)
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        model: str,
+        api_key: Optional[str] = None,
+        temperature: float = 0.6,
+        max_tokens: int = 4096,
+        timeout: float = 600,
+        retries: int = 2,
+        structured: bool = True,
+    ):
+        self.url = base_url.rstrip("/") + "/chat/completions"
+        self.model = model
+        self.headers = {"Content-Type": "application/json"}
+        if api_key:
+            self.headers["Authorization"] = f"Bearer {api_key}"
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        self.timeout = timeout
+        self.retries = retries
+        # Ask the server to constrain output to the JSON schema. Turned off
+        # automatically if the server rejects the option.
+        self.structured = structured
+
+    def _post(self, body: dict) -> str:
+        import requests
+
+        r = requests.post(self.url, json=body, headers=self.headers, timeout=self.timeout)
+        if r.status_code == 400 and "response_format" in body:
+            # Older servers don't know response_format: retry without it.
+            self.structured = False
+            body = {k: v for k, v in body.items() if k != "response_format"}
+            r = requests.post(self.url, json=body, headers=self.headers, timeout=self.timeout)
+        r.raise_for_status()
+        return r.json()["choices"][0]["message"].get("content") or ""
+
+    def predict(self, system: str, prompt: str) -> List[Outcome]:
+        body = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system + JSON_INSTRUCTIONS},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+        }
+        if self.structured:
+            body["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "outcomes", "schema": OutcomePrediction.model_json_schema()},
+            }
+        for _ in range(self.retries + 1):
+            parsed = parse_outcomes(self._post(body))
+            if parsed is not None:
+                return parsed
+        print("Warning: the model did not return valid JSON; skipping this event.")
+        return []
+
+
+def parse_outcomes(text: str) -> Optional[List[Outcome]]:
+    """Pull the outcomes JSON out of a model reply.
+
+    Reasoning models often write ``<think>...</think>`` or prose around the
+    JSON, so the reasoning is dropped and the first valid JSON object is used.
+    """
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    text = text.split("</think>")[-1]  # an opening tag the server already removed
+    decoder = json.JSONDecoder()
+    for i, ch in enumerate(text):
+        if ch != "{":
+            continue
+        try:
+            obj, _ = decoder.raw_decode(text, i)
+            return OutcomePrediction.model_validate(obj).outcomes
+        except (ValueError, ValidationError):
+            continue
+    return None
+
+
 class OutcomeChain:
     """Build a tree of probable future outcomes starting from one event.
+
+    Uses Claude by default. Pass ``backend=ServerBackend(...)`` to use your own
+    fine-tuned model instead.
 
     Example::
 
@@ -56,14 +187,12 @@ class OutcomeChain:
         self,
         event: str,
         context: str = "",
+        backend=None,
         model: str = "claude-opus-5-5",
         effort: str = "high",
-        client: Optional[anthropic.Anthropic] = None,
+        client=None,
     ):
-        # Credentials come from ANTHROPIC_API_KEY or an `ant auth login` profile.
-        self.client = client or anthropic.Anthropic()
-        self.model = model
-        self.effort = effort
+        self.backend = backend or ClaudeBackend(model=model, effort=effort, client=client)
         self.root = event
         self.context = context
         # Same shape as CausalChain.connections: event -> [(next_event, probability)]
@@ -81,21 +210,7 @@ class OutcomeChain:
             ) + "\n</chain_so_far>\n\n"
         prompt += f"<event>\n{event}\n</event>\n\nPredict the {breadth} most probable next outcomes."
 
-        response = self.client.beta.messages.parse(
-            model=self.model,
-            max_tokens=16000,
-            system=SYSTEM_PROMPT,
-            thinking={"type": "adaptive"},
-            output_config={"effort": self.effort},
-            # If the model declines for policy reasons, retry on the default fallback model.
-            betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",
-            messages=[{"role": "user", "content": prompt}],
-            output_format=OutcomePrediction,
-        )
-        if response.stop_reason == "refusal" or response.parsed_output is None:
-            return []
-        outcomes = response.parsed_output.outcomes
+        outcomes = self.backend.predict(SYSTEM_PROMPT, prompt)
         for o in outcomes:
             o.probability = min(max(o.probability, 0.0), 1.0)
         return sorted(outcomes, key=lambda o: o.probability, reverse=True)[:breadth]

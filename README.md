@@ -71,3 +71,40 @@ oc.visualize(oc.most_probable_chain())  # whole tree, most probable chain in red
 - `visualize()` needs Graphviz installed (for example, `apt-get install graphviz`).
 
 The probabilities are the model's own estimates, not calibrated frequencies. Use them to rank the outcomes, not as exact odds.
+
+### Using your own fine-tuned model
+
+`OutcomeChain` can also use your own model, for example one fine-tuned on a cluster or supercomputer. Serve it behind a chat-completions API (vLLM, Hugging Face TGI, Ollama, llama.cpp server or SGLang), then pass a `ServerBackend`:
+
+```python
+from causal_chains.OutcomeChain import OutcomeChain, ServerBackend
+
+backend = ServerBackend(
+    base_url="http://localhost:8000/v1",  # the server's address
+    model="/path/to/my-model",            # the model name the server reports
+    api_key=None,                         # only if the server needs one
+)
+oc = OutcomeChain("The central bank raises interest rates by 1%", backend=backend)
+oc.predict(depth=3, breadth=3)
+```
+
+Example setup with vLLM on a Slurm cluster, used from a laptop:
+
+```bash
+# 1. On the cluster, in a GPU job (e.g. `srun --gres=gpu:1 --pty bash`):
+pip install vllm
+vllm serve /path/to/my-model --port 8000
+# A LoRA adapter instead of merged weights:
+# vllm serve <base-model> --enable-lora --lora-modules mymodel=/path/to/adapter --port 8000
+
+# 2. On your laptop, tunnel to the compute node through the login node:
+ssh -N -L 8000:<compute-node>:8000 <user>@<login-node>
+
+# 3. Check it answers:
+curl http://localhost:8000/v1/models
+```
+
+Notes:
+- The model is asked for JSON. When the server supports it, the output is constrained to the JSON schema. Older servers that reject this option are retried without it.
+- `<think>...</think>` reasoning and any text around the JSON are removed. A reply with no valid JSON is retried (`retries=2`), then that event is skipped.
+- If your model was fine-tuned on its own prompt format, the prompts in `SYSTEM_PROMPT` and `next_outcomes` are the places to change.
