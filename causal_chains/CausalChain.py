@@ -28,7 +28,7 @@ class util:
 
 class CausalChain:
     def __init__(self,chunks=[], device="cpu"):
-        self.summarizer = pipeline("summarization", model="taskload/bart-cause-effect", device=0)
+        self.summarizer = pipeline("summarization", model="taskload/bart-cause-effect", device=device)
         self.embmodel = SentenceTransformer('sentence-transformers/all-mpnet-base-v1').to(device)
         self.chunks = chunks
         self.chunks = [a[:500] for a in self.chunks]
@@ -90,18 +90,21 @@ class CausalChain:
 
         return chains
     
-    def find_biggest_chain(self):
-      max_len = 0
+    def find_biggest_chain(self, max_length=10):
+      """Longest chain of linked effects, up to max_length events, with no repeats."""
       biggest_chain = []
-      for key in self.connections:
-          chain = [key]
-          current = key
-          for link in self.connections[key]:
-              chain.append(link[0])
-              current = link[0]
-              if len(chain) > max_len:
-                  biggest_chain = chain
-                  max_len = len(chain)
+      stack = [[key] for key in reversed(list(self.connections))]
+      while stack:
+          chain = stack.pop()
+          if len(chain) > len(biggest_chain):
+              biggest_chain = chain
+              if len(biggest_chain) >= max_length:
+                  break
+          # Connections are sorted by score, so push in reverse to try the best first.
+          next_effects = dict.fromkeys(effect for effect, _ in self.connections.get(chain[-1], []))
+          for effect in reversed(list(next_effects)):
+              if effect not in chain:
+                  stack.append(chain + [effect])
       return biggest_chain
 
     def view_pydot(self,pdot):
