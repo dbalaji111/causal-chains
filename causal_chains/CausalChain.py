@@ -4,7 +4,11 @@ import sentence_transformers
 import torch
 from tqdm import tqdm
 import pydot
-from IPython.display import Image, display
+
+try:
+    from IPython.display import Image, display
+except ImportError:  # IPython is only needed for inline display in notebooks
+    Image = display = None
 
 class util:
     def cos_sim(x,y):
@@ -108,8 +112,9 @@ class CausalChain:
       return biggest_chain
 
     def view_pydot(self,pdot):
-      plt = Image(pdot.create_png())
-      display(plt)
+      if display is not None:
+          plt = Image(pdot.create_png())
+          display(plt)
 
     def visualize(self, chain, path='chain.png'):
       graph = pydot.Dot(graph_type='digraph', rankdir='LR')
